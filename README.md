@@ -35,7 +35,7 @@ The original brief is in [docs/BRIEF.md](docs/BRIEF.md).
 
 ## Run it
 
-You only need Docker Engine and Docker Compose v2. Run these commands from the repository root:
+You only need Docker Engine and Docker Compose v2. **Run these four commands, in order, from the repository root.** They are the only commands needed to set up and test the app. Every other command in this README is optional.
 
 ```sh
 # 1. Build and start everything (the first build takes a few minutes)
@@ -52,6 +52,10 @@ docker compose run --rm cli load-large
 docker compose run --rm tests
 ```
 
+On every push, [CI](https://github.com/neeelbhavsar/heron-venues/actions/workflows/ci.yml) reads this exact block from the README and runs it on a fresh Ubuntu runner, then checks the app answers through nginx.
+
+`docker compose up` waits for the `setup` container, which applies the database migrations and creates the storage bucket.
+
 | What | Where |
 | --- | --- |
 | The app | http://localhost:8080 |
@@ -61,15 +65,19 @@ docker compose run --rm tests
 | Liveness / readiness | http://localhost:8080/healthz, http://localhost:8080/readyz |
 | Metrics (Prometheus text) | http://localhost:8080/metrics |
 
-`docker compose up` waits for the `setup` container, which applies the database migrations and creates the storage bucket. Each API container names itself in an `X-Served-By` response header, so you can see nginx switch between them:
+### Optional commands
 
-```sh
-for i in 1 2 3 4; do curl -s -o /dev/null -D - http://localhost:8080/healthz | grep -i x-served-by; done
-```
+None of these are needed for setup.
 
-You can run `seed` again safely: it skips organisations that already exist. To start from a clean database, run `docker compose run --rm cli seed --reset`, or wipe every volume with `docker compose down -v`. Run `load-large` once per seed. It refuses to run a second time because the slots would clash.
+- **See the load balancing** (needs `curl`): each API container names itself in an `X-Served-By` response header, so you can watch nginx switch between them:
 
-If ports 8080 or 8025 are already taken on your machine, set `WEB_PORT` / `MAILPIT_PORT` before `docker compose up`.
+  ```sh
+  for i in 1 2 3 4; do curl -s -o /dev/null -D - http://localhost:8080/healthz | grep -i x-served-by; done
+  ```
+
+- **Ports already taken:** if 8080 or 8025 is in use on your machine, set `WEB_PORT` / `MAILPIT_PORT` before `docker compose up`.
+- **Seeding again** is safe: `seed` skips organisations that already exist. Run `load-large` only once per seed. It refuses to run a second time because the slots would clash.
+- **Starting over (deletes all data):** `docker compose run --rm cli seed --reset` reseeds a clean database. `docker compose down -v` removes every volume.
 
 ## Demo logins
 
@@ -101,6 +109,18 @@ The seed bookings are placed relative to the day you run it, so the calendars an
 
 The three sample PDFs, plus generated forms in other layouts, go through the real upload and reading pipeline.
 
+## Try it in the browser
+
+A short tour of the main workflow. It needs only clicks, at http://localhost:8080:
+
+1. **Upload a request.** Sign in as `coordinator@harbourlight.example`. Go to **Bookings → Upload request** and choose `samples/sample-2.pdf`. It appears as *Requested*, and the reading status updates live.
+2. **Check what was read.** Open the booking. **Booking details** shows each value with its confidence, and values the reader was unsure of are highlighted. **Show text read from PDF** shows the source text. Use **Edit** to correct values, link an organiser record and choose a room, then **Save**.
+3. **Place the hold.** Click **Place hold**. The room is checked for clashes, changeover included, and the approval rules pick the approvers. The booking shows which rule decided. If the room is already taken, you get a message saying so and nothing is held.
+4. **Approve it.** In another browser or a private window, sign in as `manager@harbourlight.example`. Open **Waiting for me**, open the booking and click **Approve**. If its rule needs two approvals, approve it again as `manager2@harbourlight.example`. The Coordinator's window updates without a reload.
+5. **See the emails.** Open Mailpit at http://localhost:8025 to see the approval requests and the organiser's confirmation, with times shown in the venue's local time.
+
+Sign in as `admin@harbourlight.example` to see **Approval rules**, **Reports** and **Audit history** in the **Organisation** menu, and **Calendar** for each room's week.
+
 ## API keys
 
 The seed creates two keys for each organisation:
@@ -116,7 +136,7 @@ To create a new key, use either of these:
 - **In the app:** sign in as an Admin and go to **Settings & API → API keys → Create key**. Choose read-only or read-write and a per-minute limit. The key is shown once; creating and revoking keys is recorded in the audit history.
 - **From the command line:** `docker compose run --rm cli create-api-key --org 1 --name "Ticketing" --access read_write`. Use `--org 2` for Cedar & Stone. The command prints the new key.
 
-Try it:
+Optional: try the API from a terminal (needs `curl`):
 
 ```sh
 KEY=hv_harbour1_demo-read-write-key-for-harbourlight
@@ -130,9 +150,7 @@ All times in the API are ISO 8601 with the venue's UTC offset, for example `2026
 
 ## Tests
 
-```sh
-docker compose run --rm tests
-```
+Step 4 of [Run it](#run-it) already runs the tests. To run them again: `docker compose run --rm tests`.
 
 This runs 55 tests in the backend image against real MySQL, Redis and S3. It uses its own `heron_test` database and Redis DB, so demo data is left alone.
 
@@ -157,6 +175,29 @@ This runs 55 tests in the backend image against real MySQL, Redis and S3. It use
   - booked hours across the spring clock change.
 
 For a manual walkthrough of every screen, with expected results, see [docs/TESTING.md](docs/TESTING.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  U[Browser] -->|:8080| N
+  P[Partner systems] -->|API key| N
+  N["nginx<br/>React app + load balancer"] -->|/api, /socket.io| A1[api1]
+  N --> A2[api2]
+  A1 & A2 --> DB[(MySQL 8.4)]
+  A1 & A2 --> R[(Redis)]
+  A1 & A2 --> S3[(S3 storage<br/>SeaweedFS)]
+  R -->|BullMQ jobs| W[worker]
+  W --> DB
+  W --> S3
+  W -->|SMTP| M["Mailpit<br/>:8025"]
+  W -->|signed webhooks| P
+```
+
+- **nginx** serves the React app and spreads `/api` and the websocket traffic across both API containers.
+- **api1 and api2** are identical and keep no state of their own. Sessions, rate limits and the Socket.IO adapter live in Redis, so a user can land on either container. Uploaded PDFs go to S3.
+- **worker** takes jobs from Redis queues (BullMQ): reading PDFs, sending emails, delivering webhooks with retries, and building CSV exports. Its live updates reach browsers through Redis.
+- **MySQL** holds all data. The room-row lock that prevents double-booking is taken inside a MySQL transaction, so it works whichever API container handles the request.
 
 ## Project layout
 
